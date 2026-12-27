@@ -1,5 +1,5 @@
 {
-  "name":"dsh-subagent-control", "version":"0.2.0", "type":"module", "private":true,
+  "name":"dsh-subagent-control", "version":"0.2.1", "type":"module", "private":true,
   "description":"Control native subagent delegation, route preferences and automatic delegation instructions.",
   "engines":{"dsh":"^0.4.0-alpha.1"},
   "exports":{".":"./index.js","./client":"./client.js","./icon":"./icon.svg","./locale/*.json":"./locale/*.json"},

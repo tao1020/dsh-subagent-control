@@ -63,6 +63,7 @@ function routePolicy(config, selection) {
     backup,
     retries: Number.isInteger(retries) && retries >= 0 && retries <= 3 ? retries : 0,
     timeout: Number.isInteger(timeout) && timeout >= 5 && timeout <= 300 ? timeout : 30,
+    codexGrace: config.codexGrace?.get() !== false,
     text: `${config.auto.get() ? proactive : 'Delegate only on explicit user request.'} Use subagent, not subagent_fork or workflow. ${routing}`,
   }
 }
