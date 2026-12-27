@@ -2,7 +2,13 @@ import { excluded } from './recovery.js'
 const proactive = `Keep decisions, acceptance and reporting with the lead. Unless the user wants direct work, proactively delegate independent work: reading two or more files or modules, independent searches, extensive logs, alternatives or independent verification. Announce who does what and estimated time before dispatch. Launch independent tasks together; avoid duplicate work. Give each child the objective, scope, constraints and expected output. Require file:line or other verifiable evidence; verify unsupported claims or mark them unverified. Never delegate around permissions, approvals or safety rules.`
 
 export function policy(config, selection) {
-  if (!config.enabled.get()) return { closed: true, disabled: true, text: 'Native delegation is disabled. Work directly.' }
+  const enabled = config.enabled.get()
+  const routes = routePolicy(config, selection)
+  // Closing admission must not hide concurrent revocation from running children.
+  return enabled ? routes : { ...routes, closed: true, disabled: true, text: 'Native delegation is disabled. Work directly.' }
+}
+
+function routePolicy(config, selection) {
   const key = config.route.get()
   const secondary = config.backup?.get()
   let route, backup, defaultRoute

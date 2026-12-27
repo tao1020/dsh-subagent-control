@@ -44,7 +44,7 @@ function setup(retries = 0) {
   )
   const agent = {
     id: 'child',
-    session: { header: { origin: 'subagent' } },
+    session: { header: { origin: 'subagent' }, firstLifecycleSeq: 0, inheritedEventCount: 0 },
     model: { select: (r) => selected.push(r) },
   }
   const event = { agent, turn: 1, step: 1, signal: new AbortController().signal }
@@ -264,10 +264,123 @@ test('the first dispatch rechecks authorization and the actual requested route',
   }
 })
 
+const descriptor = { type: 'subagent/descriptor', data: { version: 3, mode: 'continuable', provider: 'native', label: 'child' } }
+const selected = (data) => ({ type: 'model/selection', data })
+const inherited = { type: 'session/end-seed', data: { inherited: true } }
+
+test('fresh forks skip history; restored forks only read their creation prefix once', async () => {
+  const { hooks, event, p } = setup()
+  p.target = {}
+  const session = event.agent.session
+  session.header.isSeeded = true
+  session.inheritedEventCount = session.firstLifecycleSeq = 5000
+  session.firstLiveSeq = 5002
+  const reads = []
+  const own = [inherited, { type: 'turn/end', data: { reason: { kind: 'forked' } } },
+    ...['next-step', 'next-turn'].map(target => ({ type: 'agent/inbox/spliced', data: { target, start: 0, removedCount: 1, inserted: [] } })),
+    { type: 'agent-preset/selected', data: { agentPreset: 'test' } }, descriptor, selected(primary), selected(backup)]
+  session.readEvents = async (from, to) => {
+    reads.push([from, to])
+    return own.slice(from - 5000, to - 5000)
+  }
+  const request = (route) => hooks['agent/request'](event, async () => route)
+  assert.equal(await request(backup), backup)
+  assert.deepEqual(reads, [])
+  event.agent.session = { ...session, firstLifecycleSeq: 1005000, firstLiveSeq: 1005000 }
+  assert.equal(await request(primary), primary)
+  await assert.rejects(request(backup), /authorization/)
+  assert.deepEqual(reads, [[5000, 5007]])
+})
+
+test('restores reject late descriptors, partial historical routes and malformed creation evidence', async () => {
+  for (const log of [[{ type: 'request/header' }, descriptor, selected(backup)],
+    [selected(primary), descriptor, selected(backup)],
+    ...[{ agentProvider: 'a' }, { mode: 'one-shot' }, { label: undefined }, { version: 4 }].map(fields =>
+      [{ ...descriptor, data: { ...descriptor.data, ...fields } }, selected(backup)])]) {
+    const { hooks, event, p } = setup()
+    p.target = {}
+    Object.assign(event.agent.session, { firstLifecycleSeq: log.length, readEvents: async (from, to) => log.slice(from, to) })
+    await assert.rejects(hooks['agent/request'](event, async () => backup), /authorization/)
+  }
+})
+
+test('a complete historical descriptor establishes the original route without reading past restore', async () => {
+  const { hooks, event, p } = setup()
+  p.target = {}
+  Object.assign(event.agent.session, { firstLifecycleSeq: 1, readEvents: async (from, to) => {
+    assert.deepEqual([from, to], [0, 1])
+    return [{ ...descriptor, data: { ...descriptor.data, agentProvider: primary.provider, agentModel: primary.model } }]
+  } })
+  assert.equal(await hooks['agent/request'](event, async () => primary), primary)
+})
+
+test('follow mode checks the child creation route, never the latest saved selection or parent prefix', async () => {
+  for (const initial of [primary, backup, undefined]) {
+    const { hooks, event, p } = setup()
+    p.target = {}
+    p.defaultRoute = primary
+    event.agent.session.header.isSeeded = true
+    const log = [descriptor, selected(backup), inherited, descriptor,
+      initial ? selected(initial) : { type: 'request/header' }, selected(backup)]
+    Object.assign(event.agent.session, {
+      inheritedEventCount: 2, firstLifecycleSeq: log.length,
+      readEvents: async (from, to) => log.slice(from, to),
+    })
+    const request = () => hooks['agent/request'](event, async () => backup)
+    if (initial === backup) assert.equal(await request(), backup)
+    else await assert.rejects(request, /authorization/)
+  }
+})
+
+test('follow mode preserves fresh provider defaults and parent inheritance but rejects unprovable restores', async () => {
+  for (const defaultRoute of [primary, undefined]) {
+    const { hooks, event, p } = setup()
+    p.target = {}
+    p.defaultRoute = defaultRoute
+    const request = () => hooks['agent/request'](event, async () => backup)
+    assert.equal(await request(), backup)
+    event.agent.session.firstLifecycleSeq = 3
+    await assert.rejects(request, /authorization/)
+    delete event.agent.session.firstLifecycleSeq
+    delete event.agent.session.inheritedEventCount
+    await assert.rejects(request, /authorization/)
+  }
+})
+
+test('disabling between hooks allows only the established ordinary first dispatch', async () => {
+  for (const cause of ['ordinary', 'different', 'free', 'retry', 'switch', 'revoked']) {
+    const { hooks, event, p, ctx, seen } = setup(1)
+    const route = cause === 'free' ? { ...primary, provider: 'our-free-model' } : primary
+    p.target = route
+    await hooks['agent/request'](event, async () => route)
+    const finish = (code) => hooks['agent/request-finish']({ ...event, reason: { kind: 'error', failure: { code } } }, () => assert.fail())
+    if (cause === 'retry' || cause === 'switch') {
+      const action = await finish(cause === 'retry' ? 'SERVER' : 'QUOTA')
+      await action.beforeResend?.()
+      await hooks['agent/request'](event, async () => route)
+    }
+    p.closed = p.disabled = true
+    if (cause === 'revoked') p.target = undefined
+    const req = { ...(cause === 'different' ? backup : route), sessionId: 'child', loop: true, signal: event.signal }
+    const dispatch = () => hooks['llm/stream'](req, () => ctx.llm.stream(req))
+    if (cause === 'ordinary') {
+      await Array.fromAsync(dispatch())
+      assert.deepEqual(seen, ['a'])
+      assert.equal(await finish('SERVER'), undefined)
+    } else {
+      assert.throws(dispatch, /authorization|excluded/, cause)
+      assert.deepEqual(seen, [])
+    }
+  }
+})
+
 test('disabling new delegation does not interrupt an established ordinary backup', async () => {
   const { hooks, event, attempt, p } = setup()
   await attempt()
   hooks['agent/status']({ ...event, status: 'idle' })
   p.disabled = p.closed = true
   assert.equal(await hooks['agent/request']({ ...event, turn: 2 }, async () => backup), backup)
+  p.backup = undefined
+  const req = { ...backup, sessionId: 'child', loop: true, signal: event.signal }
+  assert.throws(() => hooks['llm/stream'](req, () => assert.fail()), /backup authorization/)
 })

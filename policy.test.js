@@ -36,6 +36,14 @@ test('disabled and manual modes', () => {
   assert.ok(denial(policy(cfg({ enabled: false }), selection), 'subagent', {}))
   assert.match(policy(cfg({ auto: false }), selection).text, /only on explicit/)
 })
+test('disabled admission keeps route checks for running children without allowing new calls', () => {
+  const config = cfg({ enabled: false, effort: '' })
+  const p = policy(config, selection)
+  assert.deepEqual(p.target, route)
+  assert.ok(denial(p, 'subagent', route))
+  assert.equal(policy(config, { allowedRoutes: () => [] }).target, undefined)
+})
+
 test('revocation removes explicit route; invalid settings fail closed', () => {
   for (const routes of [[], undefined])
     assert.ok(denial(policy(cfg(), { allowedRoutes: () => routes }), 'subagent', route))
