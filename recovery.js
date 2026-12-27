@@ -25,15 +25,49 @@ function recoveryMode({ code, status, providerRetryAfterMs }) {
 const same = (a, b) => !!a && !!b && a.provider === b.provider && a.model === b.model
 export const excluded = (provider) => /our[-_ ]?free[-_ ]?model/i.test(provider)
 
+async function creationRoute(session) {
+  const { inheritedEventCount: start, firstLifecycleSeq: end } = session
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end) return
+  // rc.1 forks cut before the active step. At most a marker, forked turn
+  // closer and two inbox clears precede the optional preset and creation pair.
+  const fork = session.header.isSeeded
+  if (!fork && start !== 0) return
+  const events = await session.readEvents?.(start, Math.min(end, start + (fork ? 7 : 3))) ?? []
+  let i = 0
+  if (fork) {
+    if (events[i]?.type !== 'session/end-seed' || events[i].data?.inherited !== true) return
+    i++
+    if (events[i]?.type === 'turn/end' && events[i].data?.reason?.kind === 'forked') i++
+    for (const target of ['next-step', 'next-turn']) {
+      const e = events[i]
+      if (e?.type === 'agent/inbox/spliced' && e.data?.target === target && e.data.start === 0 && e.data.inserted?.length === 0) i++
+    }
+  }
+  if (events[i]?.type === 'agent-preset/selected') i++
+  const descriptor = events[i]?.type === 'subagent/descriptor' && events[i].data
+  if (descriptor?.version !== 3 || descriptor.mode !== 'continuable' ||
+    typeof descriptor.provider !== 'string' || typeof descriptor.label !== 'string') return
+  // Historical descriptors can carry their own route. Never fill a partial
+  // historical route from a later selection, or search beyond the adjacent event.
+  const { agentProvider, agentModel } = descriptor
+  const selection = events[i + 1]
+  const route = agentProvider !== undefined || agentModel !== undefined
+    ? { provider: agentProvider, model: agentModel }
+    : selection?.type === 'model/selection' && selection.data
+  if (typeof route?.provider === 'string' && route.provider && typeof route.model === 'string' && route.model) return route
+}
+
 // One request at a time per agent. A resend is a new host attempt, not a new task.
 export function recovery(ctx, current, isLoop) {
   const active = new Map()
   // Idle ends the attempt budget, not the model selection stored on a live child.
   const switchedRoutes = new WeakMap()
   const lifetime = new AbortController()
-  const mayRetry = (s, live) => !live.closed && same(s.p.target, live.target) &&
+  const initialRoutes = new WeakMap()
+  const unchanged = (s, live) => same(s.p.target, live.target) &&
     (s.p.defaultRoute === live.defaultRoute || same(s.p.defaultRoute, live.defaultRoute)) &&
     s.p.target.reasoning_effort === live.target.reasoning_effort
+  const mayRetry = (s, live) => !s.p.closed && !live.closed && unchanged(s, live)
   ctx.effect(() => () => {
     lifetime.abort()
     active.clear()
@@ -48,31 +82,33 @@ export function recovery(ctx, current, isLoop) {
   ctx.on('agent/request', async ({ agent, turn, step }, next) => {
     const config = await next()
     if (agent.session.header.origin !== 'subagent') return config
+    const { session } = agent
+    const cut = session.inheritedEventCount
+    const restored = !Number.isSafeInteger(cut) || cut < 0 || session.firstLifecycleSeq !== cut ||
+      (cut > 0 && !session.header.isSeeded)
+    if (restored && !current().target?.provider && !initialRoutes.has(session)) {
+      initialRoutes.set(session, await creationRoute(session))
+    }
     const prev = active.get(agent.id)
     const p = current()
-    // Turning off new delegations is not a request to cancel an ordinary running child.
-    if (p.disabled && !excluded(config.provider) && !prev?.attempt && !prev?.backup) {
-      active.delete(agent.id)
-      return config
-    }
-    // An inherited route is not consent. A backup is valid only after a real switch.
+    const sameStep = prev?.turn === turn && prev.step === step
+    // Admission can close without revoking an ordinary child's established route.
+    const continuing = p.disabled && p.target && !excluded(config.provider) && !sameStep
     const switched = same(config, switchedRoutes.get(agent)) && !same(config, p.target)
-    if (switched && (p.closed || !same(config, p.backup))) throw Error('Subagent backup authorization changed')
+    if (switched && ((p.closed && !continuing) || !same(config, p.backup))) throw Error('Subagent backup authorization changed')
     if (excluded(config.provider) && !same(config, p.target) && !switched)
       throw Error('Subagent Control: excluded provider')
     // A persisted selection can outlive the plugin instance that selected it.
     // Do not infer authorization from the child's last model after a restart.
-    if (!p.disabled && (p.closed || (p.target.provider && !same(config, p.target) && !switched)))
+    const expected = p.target?.provider ? p.target : initialRoutes.get(session)
+    if ((p.closed && !continuing) || (!switched && (p.target.provider || restored) && !same(config, expected)))
       throw Error('Subagent primary authorization changed')
-    if (prev?.turn === turn && prev.step === step) {
+    if (sameStep) {
       if (prev.attempt > 0 && !prev.backup && !mayRetry(prev, p)) throw Error('Subagent primary authorization changed')
       return config
     }
-    active.delete(agent.id)
     if (!switched) switchedRoutes.delete(agent)
-    if (!p.closed && (switched || same(config, p.target) || !p.target.provider)) {
-      active.set(agent.id, { turn, step, p: { ...p }, attempt: 0, primary: config, backup: switched ? p.backup : undefined })
-    }
+    active.set(agent.id, { turn, step, p: { ...p }, attempt: 0, primary: config, backup: switched ? p.backup : undefined })
     return config
   })
   ctx.on(
@@ -82,8 +118,11 @@ export function recovery(ctx, current, isLoop) {
       if (!state || !isLoop(req) || req.purpose) return next()
       const { backup, p } = state
       const live = current()
-      if (backup && (live.closed || !same(backup, live.backup))) throw Error('Subagent backup authorization changed')
-      if (!backup && (!same(req, state.primary) || !mayRetry(state, live))) throw Error('Subagent primary authorization changed')
+      const continuing = live.disabled && !state.attempt && !excluded(req.provider) && same(req, state.primary)
+      if (backup && (!same(backup, live.backup) || (live.closed && !(continuing && p.disabled && same(req, backup)))))
+        throw Error('Subagent backup authorization changed')
+      if (!backup && (!same(req, state.primary) || !unchanged(state, live) || (live.closed && !continuing)))
+        throw Error('Subagent primary authorization changed')
       if (!backup && excluded(req.provider) && !same(req, live.target))
         throw Error('Subagent Control: excluded provider')
       const switching = backup && !same(req, backup)
