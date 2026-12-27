@@ -32,6 +32,11 @@ test('Astra Medium is used for explicit delegation and rejects inherited or stro
   for (const args of [{}, gpt, { ...gpt, reasoning_effort: 'max' }]) assert.ok(denial(p, 'subagent', args))
 })
 
+test('Codex grace defaults on for existing settings and respects an explicit opt-out', () => {
+  assert.equal(policy(cfg({ timeout: 30 }), selection).codexGrace, true)
+  assert.equal(policy(cfg({ codexGrace: false }), selection).codexGrace, false)
+})
+
 test('disabled and manual modes', () => {
   assert.ok(denial(policy(cfg({ enabled: false }), selection), 'subagent', {}))
   assert.match(policy(cfg({ auto: false }), selection).text, /only on explicit/)

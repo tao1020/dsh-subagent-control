@@ -129,13 +129,17 @@ export function recovery(ctx, current, isLoop) {
       const route = switching
         ? { ...backup, reasoningEffort: undefined, maxTokens: undefined, temperature: undefined, stop: undefined }
         : {}
+      // Codex may queue or reason silently. Transport heartbeats are not DSH chunks.
+      // On a switch the frozen request still names the original provider.
+      const codex = (backup ?? req).provider === 'openai-codex'
+      const idleSeconds = codex && p.codexGrace !== false ? Math.max(p.timeout, 180) : p.timeout
       // next() owns the generation-bound prepared call. Only a real switch needs
       // a separate call (without the loop marker) for this frozen host step.
       return bounded(
         switching ? (signal) => ctx.llm.stream({ ...req, ...route, signal }) : () => next(),
         req.signal,
         lifetime.signal,
-        p.timeout * 1000,
+        idleSeconds * 1000,
         switching,
         () => { state.unconfirmedClose = true },
       )
@@ -187,6 +191,7 @@ export async function* bounded(start, parent, lifetime, ms, switching = false, o
   signal.throwIfAborted()
   const it = start(signal)[Symbol.asyncIterator]()
   let timer, stop
+  let received = false
   let cleanup
   const close = () => cleanup ??= Promise.resolve().then(() => it.return?.()).then(
     result => result?.done === true,
@@ -208,20 +213,26 @@ export async function* bounded(start, parent, lifetime, ms, switching = false, o
       if (idle.signal.aborted) {
         // The prepared request is frozen and carries only the host's signal.
         // If return() never settles, release the caller but never send in parallel.
+        const phase = received ? 'between chunks' : 'before first chunk'
+        let message = `Subagent model idle timeout (${ms / 1000}s ${phase})`
         if (onUnconfirmedClose) {
           const grace = new Promise(resolve => { timer = setTimeout(() => resolve(false), 250) })
-          if (!await Promise.race([close(), grace])) onUnconfirmedClose()
+          if (!await Promise.race([close(), grace])) {
+            onUnconfirmedClose()
+            message += '; stream closure unconfirmed, retry suppressed'
+          }
           clearTimeout(timer)
           parent.throwIfAborted()
           lifetime.throwIfAborted()
         }
         yield {
           type: 'finish',
-          reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'Subagent model idle timeout' } },
+          reason: { kind: 'error', failure: { code: 'TIMEOUT', message } },
         }
         return
       }
       if (result.done) return
+      received = true
       // DSH freezes the current step's header. Never attach backup replay state to that source.
       yield switching && result.value.type === 'finish'
         ? { ...result.value, replayState: undefined }

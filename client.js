@@ -34,6 +34,8 @@ window.__ModuleLoader__.load({
       none: '不切换',
       retries: '首选重试次数',
       timeout: '无响应超时（秒）',
+      codexGrace: 'Codex 无响应时至少等待 180 秒',
+      codexHint: 'Codex 排队或推理时可能暂时没有输出。开启后，超过 180 秒的设置仍然有效，其他模型不受影响。',
       catalogError: '加载模型列表失败。',
       retry: '重新加载',
       missing: '模型不可用，请重选',
@@ -76,6 +78,8 @@ window.__ModuleLoader__.load({
       none: 'No fallback',
       retries: 'Primary retries',
       timeout: 'Idle timeout (seconds)',
+      codexGrace: 'Wait at least 180 seconds for Codex',
+      codexHint: 'Codex can be silent while queued or reasoning. Longer timeouts still apply. Other providers are unaffected.',
       catalogError: 'Could not load models.',
       retry: 'Reload models',
       missing: 'Unavailable — select again',
@@ -202,7 +206,7 @@ window.__ModuleLoader__.load({
           if ([source, routes].some((x) => x.status === 'error' || x.status === 'unavailable'))
             return h('p', { role: 'alert' }, t('unavailable'))
           if (!source.value || !routes.value) return h('p', { role: 'status' }, t('loading'))
-          const value = edit?.value ?? source.value
+          const value = { codexGrace: true, ...(edit?.value ?? source.value) }
           const catalogValue = catalog ? catalog.value : fallback
           const groups = catalogValue?.groups
           const failed = catalog
@@ -341,7 +345,7 @@ window.__ModuleLoader__.load({
               const latest = form.getSnapshot()
               if (!writable(latest) || latest.revision !== edit.revision) throw Error('stale')
               const fields = value.enabled
-                ? ['enabled', 'auto', 'route', 'backup', 'effort', 'retries', 'timeout']
+                ? ['enabled', 'auto', 'route', 'backup', 'effort', 'retries', 'timeout', 'codexGrace']
                 : ['enabled']
               const ops = fields.map((k) => ({ op: 'set', path: [k], value: value[k] }))
               if (value.enabled && (freeRoutes.length || confirmed.length))
@@ -367,8 +371,10 @@ window.__ModuleLoader__.load({
               t(k),
               h('input', {
                 type: 'checkbox',
+                name: k,
+                'aria-describedby': k === 'codexGrace' ? `${id}-codex-hint` : undefined,
                 checked: !!value[k],
-                disabled: locked || (k === 'auto' && !value.enabled),
+                disabled: locked || (k !== 'enabled' && !value.enabled),
                 onChange: (e) => change(k, e.target.checked),
               }),
             )
@@ -466,6 +472,8 @@ window.__ModuleLoader__.load({
             numeric('retries', 0, 3),
             numeric('timeout', 5, 300),
             invalidNumbers && h('p', { role: 'alert' }, t('invalidNumbers')),
+            h('p', { id: `${id}-codex-hint` }, t('codexHint')),
+            toggle('codexGrace'),
             h('p', null, t('info')),
             !failed && !loading && missing && h('p', { role: 'alert' }, t('missing')),
             grant &&

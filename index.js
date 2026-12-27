@@ -16,6 +16,7 @@ export const Config = z.object({
   confirmedFreeRoutes: z.array(z.string()).default([]).volatile(),
   retries: z.number().default(0).volatile(),
   timeout: z.number().default(30).volatile(),
+  codexGrace: z.boolean().default(true).volatile(),
   effort: z.string().default('high').volatile(),
 })
 export const inject = ['llm', 'systemPrompt', 'tools', 'settings', 'subagentModelSelection']

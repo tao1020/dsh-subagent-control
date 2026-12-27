@@ -330,6 +330,20 @@ test('stale drafts have an explicit reload path; readonly or missing revisions b
   }
 })
 
+test('Codex grace is on for older settings, saves independently and leaves the numeric timeout intact', async () => {
+  const { field, plugin, writes, submit } = await mount()
+  const grace = field('codexGrace')
+  assert.equal(grace.props.type, 'checkbox')
+  assert.equal(grace.props.checked, true)
+  grace.props.onChange({ target: { checked: false } })
+  assert.deepEqual(writes, [])
+  await submit(false)
+  assert.deepEqual(writes.map(([id]) => id), ['plugin'])
+  assert.equal(plugin.snapshot.value.codexGrace, false)
+  assert.equal(field('codexGrace').props.checked, false)
+  assert.equal(plugin.snapshot.value.timeout, 30)
+})
+
 test('rejects invalid number edits and coalesces synchronous duplicate submissions', async () => {
   for (const [name, value] of [['retries', 4], ['retries', -1], ['timeout', 4], ['timeout', 301], ['timeout', 5.5]]) {
     const { field, writes, submit, render } = await mount()

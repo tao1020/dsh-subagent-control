@@ -218,6 +218,89 @@ test('cleanup failures never replace a completed stream or an iteration error', 
   }
 })
 
+const codex = { provider: 'openai-codex', model: 'slow' }
+
+test('Codex can wait past 30s before and between chunks, including the step after a tool', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { hooks, event, p } = setup(3)
+  p.target = codex
+  p.timeout = 30
+  for (const step of [1, 2]) {
+    await hooks['agent/request']({ ...event, step }, async () => codex)
+    const req = Object.freeze({ ...codex, sessionId: 'child', loop: true, signal: event.signal })
+    const stream = hooks['llm/stream'](req, async function* () {
+      await new Promise(resolve => setTimeout(resolve, 31000))
+      yield { type: 'text-delta', text: 'ok' }
+      await new Promise(resolve => setTimeout(resolve, 160000))
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })
+    const first = stream.next()
+    t.mock.timers.tick(31000)
+    assert.equal((await first).value.type, 'text-delta')
+    const last = stream.next()
+    t.mock.timers.tick(160000)
+    assert.equal((await last).value.reason.kind, 'stop')
+    await stream.return()
+  }
+})
+
+test('a silent continuation reports the gap, but user cancellation still stops the wait immediately', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const cancel of [true, false]) {
+    const user = new AbortController()
+    const stream = bounded(async function* () {
+      yield { type: 'text-delta', text: 'start' }
+      await new Promise(() => {})
+    }, user.signal, new AbortController().signal, 180000)
+    assert.equal((await stream.next()).value.text, 'start')
+    const pending = stream.next()
+    if (cancel) {
+      user.abort()
+      await assert.rejects(pending, { name: 'AbortError' })
+    } else {
+      t.mock.timers.tick(180000)
+      const { failure } = (await pending).value.reason
+      assert.equal(failure.code, 'TIMEOUT')
+      assert.match(failure.message, /180s between chunks/)
+    }
+    await stream.return()
+  }
+})
+
+test('idle limit follows the actual provider, including a switch with a frozen primary header', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const [source, fallback, timeout, codexGrace, expected] of [
+    [codex, null, 30, true, 180], [codex, null, 240, true, 240], [codex, null, 5, false, 5],
+    [primary, null, 30, true, 30], [primary, codex, 30, true, 180], [codex, backup, 30, true, 30],
+  ]) {
+    const { hooks, event, p, ctx } = setup()
+    Object.assign(p, { target: source, backup: fallback, timeout, codexGrace })
+    await hooks['agent/request'](event, async () => source)
+    if (fallback) {
+      const action = await hooks['agent/request-finish']({ ...event, reason: { kind: 'error', failure: { code: 'SERVER' } } })
+      await action.beforeResend()
+      await hooks['agent/request'](event, async () => source)
+    }
+    let closed = 0
+    const stalled = () => ({
+      [Symbol.asyncIterator]() { return this },
+      next: () => new Promise(() => {}),
+      return() { closed++; return { done: true } },
+    })
+    ctx.llm.stream = stalled
+    const req = Object.freeze({ ...source, sessionId: 'child', loop: true, signal: event.signal })
+    const finish = Array.fromAsync(hooks['llm/stream'](req, stalled))
+    t.mock.timers.tick(expected * 1000 - 1)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(closed, 0)
+    t.mock.timers.tick(1)
+    const [chunk] = await finish
+    assert.equal(closed, 1)
+    assert.equal(chunk.reason.failure.code, 'TIMEOUT')
+    assert.match(chunk.reason.failure.message, new RegExp(`${expected}s before first chunk`))
+  }
+})
+
 test('native streams use the prepared endpoint once; a stuck iterator blocks overlapping retries', async () => {
   for (const cooperative of [true, false]) {
     const { hooks, event, p, ctx } = setup(2)
@@ -239,6 +322,7 @@ test('native streams use the prepared endpoint once; a stuck iterator blocks ove
     assert.equal(invoked, 1)
     assert.equal(closed, 1)
     assert.equal(finish.reason.failure.code, 'TIMEOUT')
+    assert.equal(finish.reason.failure.message.includes('retry suppressed'), !cooperative)
     assert.equal(action?.kind, cooperative ? 'retry' : undefined)
   }
 })
