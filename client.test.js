@@ -128,22 +128,45 @@ test('grants only selected model on consent', async () => {
   assert.equal(writes[1][1].find((x) => x.path[0] === 'backup').value, '["other","one"]')
 })
 
-test('confirming an existing selection is enough to save, without restoring dormant routes', async () => {
+test('disabled permissions are neither replaced nor reactivated', async () => {
   const old = { provider: 'dormant', model: 'other' }
-  for (const enabled of [false, true]) {
-    const { field, render, writes, primary, submit } = await mount(undefined, undefined, {
-      enabled,
-      allowedModels: [old],
+  for (const settings of [{ allowedModels: [old] }, { allowedModels: [], allowParentModel: false }]) {
+    const { field, render, writes, select, submit } = await mount(undefined, undefined, { enabled: false, ...settings })
+    select('backup', '["other","one"]')
+    assert.match(JSON.stringify(render()), /inactiveGrant/)
+    assert.equal(field('grant'), undefined)
+    await submit(true)
+    assert.equal(writes.length, 0)
+  }
+})
+
+test('legacy defaults still require explicit consent and preserve manual grants', async () => {
+  const old = { provider: 'other', model: 'one' }
+  const { field, writes, primary, submit } = await mount(undefined, undefined, {
+    enabled: true, allowedModels: [old], defaultModel: { provider: 'p', model: 'one' },
+  })
+  field('grant').props.onChange({ target: { checked: true } })
+  await submit(false)
+  assert.equal(writes.length, 0)
+  await submit(true)
+  assert.deepEqual(writes[0][1][0].value, [old, primary])
+})
+
+test('locked default is not copied to the manual list even when granting a same-id backup', async () => {
+  for (const allowParentModel of [true, false]) {
+    const { field, writes, select, submit } = await mount(undefined, undefined, {
+      enabled: true, allowedModels: [], defaultModel: { provider: 'p', model: 'one' }, allowParentModel,
     })
-    const save = () => render().children.find((n) => n?.props?.type === 'submit')
-    assert.equal(save().props.disabled, true)
-    assert.equal(JSON.stringify(render()).includes('replaceGrant'), !enabled)
-    field('grant').props.onChange({ target: { checked: true } })
-    assert.ok(!save().props.disabled)
+    assert.equal(field('grant'), undefined)
+    select('backup', '["other","one"]')
     await submit(false)
     assert.equal(writes.length, 0)
     await submit(true)
-    assert.deepEqual(writes[0][1][0].value, enabled ? [old, primary] : [primary])
+    assert.deepEqual(writes[0], ['host', [
+      { op: 'set', path: ['allowedModels'], value: [{ provider: 'other', model: 'one' }] },
+      { op: 'set', path: ['enabled'], value: true },
+    ]])
+    assert.equal(writes[1][0], 'plugin')
   }
 })
 

@@ -41,7 +41,7 @@ window.__ModuleLoader__.load({
       missing: '模型不可用，请重选',
       missingEffort: '当前模型不再提供这个推理档位，请重新选择推理强度。',
       grant: '同意将以下模型加入 DSH 子代理白名单，允许接收任务上下文：',
-      replaceGrant: '同意重新启用子代理模型选择，用以下模型替换已停用的白名单，仅允许它们接收任务上下文：',
+      inactiveGrant: '模型选择已停用。请先在 DSH 原生设置中检查并启用已有授权。',
       privacy: '我确认允许以下 Our Free Model 模型接收子任务上下文：',
       partial: '白名单已更新，但插件设置未保存。请重新打开核对。',
       unverified: '写入后配置又发生变化。请重新核对授权和插件设置。',
@@ -85,8 +85,7 @@ window.__ModuleLoader__.load({
       missing: 'Unavailable — select again',
       missingEffort: 'This reasoning level is no longer available. Select another effort.',
       grant: 'Authorize these subagent models to receive task context: ',
-      replaceGrant:
-        'Re-enable model selection and replace the inactive allowlist. Authorize only these models to receive task context: ',
+      inactiveGrant: 'Model selection is off. Review and enable existing permissions in DSH settings first.',
       privacy: 'I allow these Our Free Model routes to receive subtask context: ',
       partial: 'Allowlist updated but settings not saved. Reopen to verify.',
       unverified: 'Settings changed after the write. Check the allowlist and plugin settings again.',
@@ -128,6 +127,11 @@ window.__ModuleLoader__.load({
     }
     const freeProvider = (id) => /our[-_ ]?free[-_ ]?model/i.test(id)
     const routeKey = (r) => JSON.stringify([r.provider, r.model])
+    // Mirror allowedRoutes() without a parent: a session-only grant cannot authorize a global backup.
+    const allows = (settings, key) => settings?.enabled && (
+      settings.allowedModels?.some(r => routeKey(r) === key) ||
+      (typeof settings.allowParentModel === 'boolean' && settings.defaultModel && routeKey(settings.defaultModel) === key)
+    )
     const writable = (snapshot) => snapshot.status === 'ready' && snapshot.writable && Number.isSafeInteger(snapshot.revision)
     const validNumber = (x, min, max) => Number.isInteger(x) && x >= min && x <= max
     function supports(snapshot, selected, draft) {
@@ -242,11 +246,11 @@ window.__ModuleLoader__.load({
           const blockedDefault = value.enabled && !value.route && hostDefault && freeProvider(hostDefault.provider)
           const preview = value.route ? choices.get(value.route) : hostDefault ? `${hostDefault.provider} / ${hostDefault.model}` : t('inherit')
           const invalidNumbers = value.enabled && (!validNumber(value.retries, 0, 3) || !validNumber(value.timeout, 5, 300))
-          const blocked = value.enabled && (loading || failed || missing || missingEffort || blockedDefault || invalidNumbers)
           const allowed = routes.value.allowedModels ?? []
-          const need = selected.filter(
-            (k) => !routes.value.enabled || !allowed.some((r) => routeKey(r) === k),
-          )
+          const inactiveGrant = value.enabled && selected.length > 0 && !routes.value.enabled &&
+            (allowed.length > 0 || routes.value.allowParentModel !== undefined)
+          const blocked = value.enabled && (loading || failed || missing || missingEffort || blockedDefault || invalidNumbers || inactiveGrant)
+          const need = selected.filter(k => !allows(routes.value, k))
           const grant = value.enabled && !blocked && need.length > 0
           const confirmed = source.value.confirmedFreeRoutes ?? []
           const freeRoutes = selected.filter((k) => free.has(k))
@@ -264,8 +268,7 @@ window.__ModuleLoader__.load({
           const catalogReady = () => !value.enabled || !catalog || supports(directory.catalogState.getSnapshot(), selected, value)
           const authorized = () => {
             const actual = native.getSnapshot()
-            return !value.enabled || !selected.length || (actual.status === 'ready' && actual.value?.enabled &&
-              selected.every(k => actual.value.allowedModels?.some(r => routeKey(r) === k)))
+            return !value.enabled || !selected.length || (actual.status === 'ready' && selected.every(k => allows(actual.value, k)))
           }
           function discard() {
             if (gate.saving) return
@@ -305,9 +308,7 @@ window.__ModuleLoader__.load({
                   edit.revision !== pluginSnapshot.revision || edit.nativeRevision !== hostSnapshot.revision)
                 throw Error('stale')
               if (grant) {
-                const list = routes.value.enabled
-                  ? allowed.map(({ provider, model }) => ({ provider, model }))
-                  : []
+                const list = [...allowed]
                 for (const k of need) {
                   const [provider, model] = JSON.parse(k)
                   if (!list.some((r) => r.provider === provider && r.model === model))
@@ -476,8 +477,8 @@ window.__ModuleLoader__.load({
             toggle('codexGrace'),
             h('p', null, t('info')),
             !failed && !loading && missing && h('p', { role: 'alert' }, t('missing')),
-            grant &&
-              consent('grant', need, !routes.value.enabled && allowed.length ? 'replaceGrant' : 'grant'),
+            inactiveGrant && h('p', { role: 'alert' }, t('inactiveGrant')),
+            grant && consent('grant', need, 'grant'),
             privacy && consent('privacy', freeRoutes),
             h(
               'button',
