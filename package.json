@@ -1,9 +1,9 @@
 {
-  "name":"dsh-subagent-control", "version":"0.2.2", "type":"module", "private":true,
-  "description":"Control native subagent delegation, route preferences and automatic delegation instructions.",
+  "name":"dsh-subagent-control", "version":"0.3.0", "type":"module", "private":true,
+  "description":"Choose the native subagent default and backup models.",
   "engines":{"dsh":"^0.4.0-alpha.1"},
   "exports":{".":"./index.js","./client":"./client.js","./icon":"./icon.svg","./locale/*.json":"./locale/*.json"},
   "files":["index.js","policy.js","recovery.js","client.js","icon.svg","locale","cordis.patch.yml"],
   "scripts":{"test":"node --test"},
-  "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web","immediately":true,"inject":["@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-locale","@deepseek-ai/dsh-api-remotes"]}}
+  "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web","immediately":true,"inject":["@deepseek-ai/dsh-client-ui-settings","@deepseek-ai/dsh-client-locale"]}}
 }
